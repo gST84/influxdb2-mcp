@@ -1,5 +1,7 @@
 # influxdb2-mcp
 
+[![Docker image](https://github.com/gST84/influxdb2-mcp/actions/workflows/docker.yml/badge.svg)](https://github.com/gST84/influxdb2-mcp/actions/workflows/docker.yml)
+
 An [MCP](https://modelcontextprotocol.io) server for **InfluxDB 2.x**, packaged as a Docker app with a
 web page for its settings. Connect Claude (or any MCP client) to your InfluxDB and let it explore
 buckets, measurements and tags, and run Flux queries.
@@ -12,12 +14,24 @@ buckets, measurements and tags, and run Flux queries.
 
 ## Quick start
 
+With Docker Compose (uses the prebuilt image for amd64, arm64 and armv7):
+
 ```bash
-git clone https://github.com/gST84/influxdb2-mcp.git
-cd influxdb2-mcp
-docker compose up -d --build
+curl -O https://raw.githubusercontent.com/gST84/influxdb2-mcp/main/docker-compose.yml
+docker compose up -d
 docker logs influxdb2-mcp      # shows the generated admin password on first start
 ```
+
+Or with plain Docker:
+
+```bash
+docker run -d --name influxdb2-mcp --restart unless-stopped \
+  -p 8787:8787 -v influxdb2-mcp-data:/data \
+  ghcr.io/gst84/influxdb2-mcp:latest
+```
+
+To build from source instead: clone the repo, uncomment `build: .` in `docker-compose.yml`
+(and comment out `image:`), then run `docker compose up -d --build`.
 
 Open `http://<host>:8787/`, log in as **admin**, and fill in:
 
@@ -91,6 +105,14 @@ Or as a local stdio MCP server:
 INFLUX_URL=http://localhost:8086 INFLUX_ORG=my-org INFLUX_TOKEN_FILE=~/.influx-token \
   python3 server.py --stdio
 ```
+
+## Updating
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+Images are tagged `latest` (main branch), `X.Y.Z` and `X.Y` (releases) and `sha-<commit>`.
 
 ## Security notes
 

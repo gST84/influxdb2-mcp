@@ -1,7 +1,8 @@
 services:
   influxdb2-mcp:
-    build: .
-    image: influxdb2-mcp:latest
+    image: ghcr.io/gst84/influxdb2-mcp:latest
+    # To build from source instead of pulling: comment out "image" and uncomment "build".
+    # build: .
     container_name: influxdb2-mcp
     restart: unless-stopped
     ports:
