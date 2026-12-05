@@ -60,9 +60,9 @@ jobs:
       - name: Smoke test
         if: github.event_name != 'pull_request'
         run: |
-          docker run -d --name t -p 8787:8787 -e ADMIN_PASSWORD=x -e MCP_API_KEY=k "${IMAGE}:sha-${GITHUB_SHA::7}"
+          docker run -d --name smoke-test -p 8787:8787 -e ADMIN_PASSWORD=x -e MCP_API_KEY=k "${IMAGE}:sha-${GITHUB_SHA::7}"
           for i in $(seq 1 20); do curl -fs http://127.0.0.1:8787/healthz && break; sleep 1; done
           curl -fs -X POST http://127.0.0.1:8787/mcp -H 'Authorization: Bearer k' \
             -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -q query_flux
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/)" = 401
-          docker logs t
+          docker logs smoke-test
