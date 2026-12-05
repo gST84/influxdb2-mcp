@@ -1,0 +1,19 @@
+services:
+  influxdb2-mcp:
+    build: .
+    image: influxdb2-mcp:latest
+    container_name: influxdb2-mcp
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - influxdb2-mcp-data:/data
+    # Everything below is optional: you can also fill it all in on the web page.
+    # environment:
+    #   ADMIN_PASSWORD: "choose-a-password"     # otherwise generated, see: docker logs influxdb2-mcp
+    #   INFLUX_URL: "http://192.168.1.10:8086"  # INFLUX_* only seed the settings on the first start
+    #   INFLUX_ORG: "my-org"
+    #   INFLUX_BUCKET: "my-bucket"
+
+volumes:
+  influxdb2-mcp-data:
