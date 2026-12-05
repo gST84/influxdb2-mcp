@@ -89,9 +89,63 @@ Environment variables:
 | Variable | Purpose |
 |---|---|
 | `PORT` | HTTP port (default `8787`) |
-| `ADMIN_PASSWORD` | Settings page password. Always overrides the stored one — use it to reset a forgotten password. |
-| `MCP_API_KEY` | Bearer key for `/mcp`. Always overrides the stored one. Generated if unset. |
+| `ADMIN_PASSWORD` / `ADMIN_PASSWORD_FILE` | Settings page password. Always overrides the stored one — use it to reset a forgotten password. |
+| `MCP_API_KEY` / `MCP_API_KEY_FILE` | Bearer key for `/mcp`. Always overrides the stored one. Generated if unset. |
+| `INFLUX_TOKEN_FILE` | Read the InfluxDB token from a file (e.g. a Docker secret) instead of storing it. Read on every request, so you can rotate it without a restart. |
 | `INFLUX_URL`, `INFLUX_ORG`, `INFLUX_TOKEN`, `INFLUX_BUCKET`, `INFLUX_ALLOW_WRITE`, `INFLUX_MAX_ROWS` | Only seed the settings on the very first start. |
+
+### How secrets are stored
+
+| Secret | Stored as |
+|---|---|
+| Admin password | PBKDF2-SHA256 hash (600,000 iterations, random salt) — never in plain text |
+| InfluxDB token | Plain text in `config.json` (mode `600`, container user only), **or** not stored at all when `INFLUX_TOKEN_FILE` is used |
+| MCP API key | Plain text in `config.json` — it has to be shown on the settings page |
+
+The token is never sent back to the browser; the page only shows its last 4 characters.
+Upgrading from 1.0.x converts a stored plain-text admin password to a hash on first start.
+
+### Docker secrets
+
+Keep the InfluxDB token (and optionally the admin password) out of the settings file and the compose file:
+
+```yaml
+services:
+  influxdb2-mcp:
+    image: ghcr.io/gst84/influxdb2-mcp:latest
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - influxdb2-mcp-data:/data
+    environment:
+      INFLUX_URL: "http://192.168.1.10:8086"
+      INFLUX_ORG: "my-org"
+      INFLUX_TOKEN_FILE: /run/secrets/influx_token
+      ADMIN_PASSWORD_FILE: /run/secrets/mcp_admin_password
+    secrets:
+      - influx_token
+      - mcp_admin_password
+
+secrets:
+  influx_token:
+    file: ./secrets/influx_token.txt
+  mcp_admin_password:
+    file: ./secrets/mcp_admin_password.txt
+
+volumes:
+  influxdb2-mcp-data:
+```
+
+The container runs as uid `10001`, so the secret files must be readable by that user
+(with plain Docker Compose they are bind-mounted with the host file's permissions):
+
+```bash
+mkdir -p secrets && chmod 700 secrets
+printf '%s' 'your-influx-token' > secrets/influx_token.txt
+printf '%s' 'a-strong-password' > secrets/mcp_admin_password.txt
+sudo chown 10001 secrets/*.txt && sudo chmod 400 secrets/*.txt
+```
 
 ## Running without Docker
 
@@ -119,6 +173,7 @@ Images are tagged `latest` (main branch), `X.Y.Z` and `X.Y` (releases) and `sha-
 - Traffic is plain HTTP. Outside a trusted network, put a reverse proxy with HTTPS in front;
   `X-Forwarded-Proto` and `X-Forwarded-Host` are honoured for the URLs shown on the page.
 - Use a read-only InfluxDB token unless you need the write tool.
+- Prefer `INFLUX_TOKEN_FILE` (Docker secrets) so the token is not stored in the settings volume.
 - Anyone with the API key can query everything the InfluxDB token can read. Rotate the key on the settings page if it leaks.
 
 ## License

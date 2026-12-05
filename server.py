@@ -5,18 +5,24 @@ No third-party dependencies. Settings are stored in CONFIG_PATH (default /data/c
 and edited on the web page at http://<host>:<port>/ (HTTP basic auth, user "admin").
 
 Environment variables:
-  PORT            HTTP port (default 8787)
-  CONFIG_PATH     settings file (default /data/config.json)
-  ADMIN_PASSWORD  password for the settings page; if set it always overrides the stored one.
-                  If neither exists, one is generated and printed to the log on first start.
-  MCP_API_KEY     bearer key for /mcp; if set it always overrides the stored one (else generated).
+  PORT              HTTP port (default 8787)
+  CONFIG_PATH       settings file (default /data/config.json)
+  ADMIN_PASSWORD    password for the settings page; if set it always overrides the stored one.
+                    If neither exists, one is generated and printed to the log on first start.
+                    Only a PBKDF2-SHA256 hash of the password is stored.
+  MCP_API_KEY       bearer key for /mcp; if set it always overrides the stored one (else generated).
+  INFLUX_TOKEN_FILE path to a file holding the InfluxDB token (e.g. a Docker secret). The token is
+                    read from that file on every request and never written to the settings file.
+  ADMIN_PASSWORD_FILE, MCP_API_KEY_FILE
+                    like ADMIN_PASSWORD / MCP_API_KEY, but read from a file (Docker secrets).
   INFLUX_URL, INFLUX_ORG, INFLUX_TOKEN, INFLUX_BUCKET, INFLUX_ALLOW_WRITE, INFLUX_MAX_ROWS
-                  only used to seed the settings file on first start.
+                    only used to seed the settings file on first start.
 
 Run `python server.py --stdio` to use it as a local stdio MCP server instead.
 """
 import base64
 import csv
+import hashlib
 import hmac
 import html
 import io
@@ -30,7 +36,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 CONFIG_PATH = os.environ.get("CONFIG_PATH", "/data/config.json")
 PORT = int(os.environ.get("PORT", "8787"))
@@ -43,7 +49,7 @@ DEFAULTS = {
     "allow_write": False,
     "max_rows": 500,
     "mcp_api_key": "",
-    "admin_password": "",
+    "admin_password_hash": "",
 }
 SEED_ENV = {
     "influx_url": "INFLUX_URL", "influx_org": "INFLUX_ORG", "influx_token": "INFLUX_TOKEN",
@@ -85,6 +91,66 @@ def _coerce(key, value):
     return str(value).strip()
 
 
+def env_secret(name):
+    """Value of $NAME, or the contents of the file named by $NAME_FILE (Docker secrets)."""
+    if os.environ.get(name):
+        return os.environ[name]
+    path = os.environ.get(name + "_FILE")
+    if path:
+        with open(path) as f:
+            return f.read().strip()
+    return ""
+
+
+def token_file():
+    path = os.environ.get("INFLUX_TOKEN_FILE", "")
+    return os.path.expanduser(path) if path else ""
+
+
+def effective_token(cfg):
+    """The InfluxDB token: from INFLUX_TOKEN_FILE (read on every call) or the settings file."""
+    path = token_file()
+    if path:
+        try:
+            with open(path) as f:
+                return f.read().strip()
+        except OSError as e:
+            raise RuntimeError(f"Cannot read INFLUX_TOKEN_FILE {path}: {e.strerror}")
+    return cfg["influx_token"]
+
+
+# Passwords are stored as PBKDF2-SHA256 hashes. Basic auth re-sends the password on every
+# request, so after one successful (slow) check a fast keyed digest is cached in memory.
+PBKDF2_ITERATIONS = 600_000
+_verified = {}
+
+
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ITERATIONS)
+    return "pbkdf2_sha256${}${}${}".format(
+        PBKDF2_ITERATIONS, base64.b64encode(salt).decode(), base64.b64encode(dk).decode())
+
+
+def verify_password(password, stored):
+    try:
+        algo, iterations, salt, dk = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        salt, dk, iterations = base64.b64decode(salt), base64.b64decode(dk), int(iterations)
+    except (ValueError, TypeError):
+        return False
+    fast = hashlib.sha256(stored.encode() + b"\0" + password.encode()).digest()
+    cached = _verified.get(stored)
+    if cached is not None and hmac.compare_digest(cached, fast):
+        return True
+    ok = hmac.compare_digest(hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations), dk)
+    if ok:
+        _verified.clear()
+        _verified[stored] = fast
+    return ok
+
+
 def init_cfg():
     first = not os.path.exists(CONFIG_PATH)
     cfg = load_cfg()
@@ -92,18 +158,34 @@ def init_cfg():
         for key, env in SEED_ENV.items():
             if os.environ.get(env):
                 cfg[key] = _coerce(key, os.environ[env])
-    if os.environ.get("ADMIN_PASSWORD"):
-        cfg["admin_password"] = os.environ["ADMIN_PASSWORD"]
-    if os.environ.get("MCP_API_KEY"):
-        cfg["mcp_api_key"] = os.environ["MCP_API_KEY"]
-    if not cfg["admin_password"]:
-        cfg["admin_password"] = secrets.token_urlsafe(12)
+    # Migrate a plain-text admin password from v1.0.x to a hash.
+    legacy = cfg.pop("admin_password", "")
+    if legacy and not cfg["admin_password_hash"]:
+        cfg["admin_password_hash"] = hash_password(legacy)
+        print("Migrated the stored admin password to a PBKDF2 hash.", flush=True)
+    env_pw = env_secret("ADMIN_PASSWORD")
+    if env_pw and not verify_password(env_pw, cfg["admin_password_hash"]):
+        cfg["admin_password_hash"] = hash_password(env_pw)
+    if not cfg["admin_password_hash"]:
+        generated = secrets.token_urlsafe(12)
+        cfg["admin_password_hash"] = hash_password(generated)
         print("=" * 60, flush=True)
-        print(f"Generated admin password for the settings page: {cfg['admin_password']}", flush=True)
+        print(f"Generated admin password for the settings page: {generated}", flush=True)
         print("Log in as user 'admin'. Change it on the settings page.", flush=True)
         print("=" * 60, flush=True)
+    env_key = env_secret("MCP_API_KEY")
+    if env_key:
+        cfg["mcp_api_key"] = env_key
     if not cfg["mcp_api_key"]:
         cfg["mcp_api_key"] = secrets.token_urlsafe(32)
+    if token_file():
+        if cfg["influx_token"]:
+            print("INFLUX_TOKEN_FILE is set: removed the token stored in the settings file.", flush=True)
+        cfg["influx_token"] = ""
+        try:
+            effective_token(cfg)
+        except RuntimeError as e:
+            print(f"Warning: {e}", flush=True)
     save_cfg(cfg)
     return cfg
 
@@ -114,7 +196,7 @@ class Influx:
     def __init__(self, cfg):
         self.url = cfg["influx_url"].rstrip("/")
         self.org = cfg["influx_org"]
-        self.token = cfg["influx_token"]
+        self.token = effective_token(cfg)
         self.bucket = cfg["default_bucket"]
         self.max_rows = int(cfg["max_rows"])
 
@@ -387,7 +469,7 @@ code{{font-size:13px}} .status{{display:inline-block;width:9px;height:9px;border
 <div class="row"><div><label>Organization</label><input type="text" name="influx_org" value="{influx_org}"></div>
 <div><label>Default bucket <span class="hint">optional</span></label><input type="text" name="default_bucket" value="{default_bucket}"></div></div>
 <label>API token <span class="hint">{token_hint}</span></label>
-<input type="password" name="influx_token" placeholder="leave empty to keep the current token" autocomplete="new-password">
+<input type="password" name="influx_token" placeholder="{token_placeholder}" autocomplete="new-password" {token_disabled}>
 <div class="row"><div><label>Max rows per query</label><input type="number" name="max_rows" min="1" max="100000" value="{max_rows}"></div><div></div></div>
 <label class="check"><input type="checkbox" name="allow_write" {allow_write}> Enable the write tool (write_line_protocol)</label>
 <h2 style="margin-top:22px">Settings page</h2>
@@ -411,23 +493,32 @@ code{{font-size:13px}} .status{{display:inline-block;width:9px;height:9px;border
 
 def render_page(cfg, endpoint, message="", test_result=""):
     e = html.escape
-    tok = cfg["influx_token"]
+    if token_file():
+        token_hint = f"read from secret file {token_file()}"
+        token_placeholder, token_disabled = "managed by INFLUX_TOKEN_FILE", "disabled"
+    else:
+        tok = cfg["influx_token"]
+        token_hint = f"set (…{tok[-4:]})" if tok else "not set"
+        token_placeholder, token_disabled = "leave empty to keep the current token", ""
+    admin_env = ""
+    if os.environ.get("ADMIN_PASSWORD") or os.environ.get("ADMIN_PASSWORD_FILE"):
+        admin_env = " — note: ADMIN_PASSWORD(_FILE) in the environment overrides this on restart"
     json_cfg = json.dumps({"mcpServers": {"influxdb2": {
         "type": "http", "url": endpoint, "headers": {"Authorization": "Bearer " + cfg["mcp_api_key"]}}}}, indent=2)
     return PAGE.format(
         version=VERSION, endpoint=e(endpoint), message=message, test_result=test_result,
         influx_url=e(cfg["influx_url"]), influx_org=e(cfg["influx_org"]), default_bucket=e(cfg["default_bucket"]),
-        token_hint=e(f"set (…{tok[-4:]})" if tok else "not set"), max_rows=int(cfg["max_rows"]),
-        allow_write="checked" if cfg["allow_write"] else "",
-        admin_env=" — note: ADMIN_PASSWORD in the environment overrides this on restart" if os.environ.get("ADMIN_PASSWORD") else "",
+        token_hint=e(token_hint), token_placeholder=e(token_placeholder), token_disabled=token_disabled,
+        max_rows=int(cfg["max_rows"]), allow_write="checked" if cfg["allow_write"] else "",
+        admin_env=e(admin_env),
         api_key=e(cfg["mcp_api_key"]), json_cfg=e(json_cfg))
 
 
 def run_test(cfg):
-    ix = Influx(cfg)
-    lines = [f"Health: {ix.health()}"]
-    ok = False
+    ok, lines = False, []
     try:
+        ix = Influx(cfg)
+        lines.append(f"Health: {ix.health()}")
         names = [b["name"] for b in ix.buckets()]
         lines.append(f"Token OK — {len(names)} bucket(s) visible: {', '.join(names) or '(none)'}")
         ok = True
@@ -441,7 +532,9 @@ def run_test(cfg):
 
 
 MESSAGES = {"saved": ("ok", "Settings saved."), "rotated": ("ok", "New API key generated — update your clients."),
-            "badurl": ("bad", "Invalid InfluxDB URL: use http:// or https://")}
+            "badurl": ("bad", "Invalid InfluxDB URL: use http:// or https://"),
+            "shortpw": ("bad", "Not saved: the admin password must be at least 8 characters."),
+            "pwchanged": ("ok", "Settings saved and admin password changed.")}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -487,7 +580,7 @@ class Handler(BaseHTTPRequestHandler):
             _user, _, pw = base64.b64decode(h[6:]).decode().partition(":")
         except Exception:
             return False
-        return hmac.compare_digest(pw.encode(), cfg["admin_password"].encode())
+        return verify_password(pw, cfg["admin_password_hash"])
 
     def require_admin(self, cfg):
         if self.is_admin(cfg):
@@ -556,17 +649,20 @@ class Handler(BaseHTTPRequestHandler):
             cfg["influx_url"] = url
             cfg["influx_org"] = f("influx_org").strip()
             cfg["default_bucket"] = f("default_bucket").strip()
-            if f("influx_token").strip():
+            if f("influx_token").strip() and not token_file():
                 cfg["influx_token"] = f("influx_token").strip()
             try:
                 cfg["max_rows"] = _coerce("max_rows", f("max_rows") or 500)
             except ValueError:
                 pass
             cfg["allow_write"] = "allow_write" in form
-            if f("admin_password"):
-                cfg["admin_password"] = f("admin_password")
+            new_pw = f("admin_password")
+            if new_pw:
+                if len(new_pw) < 8:
+                    return self.redirect("./?m=shortpw")
+                cfg["admin_password_hash"] = hash_password(new_pw)
             save_cfg(cfg)
-            return self.redirect("./?m=saved")
+            return self.redirect("./?m=pwchanged" if new_pw else "./?m=saved")
         if p == "/rotate-key":
             cfg["mcp_api_key"] = secrets.token_urlsafe(32)
             save_cfg(cfg)
@@ -600,9 +696,6 @@ def run_stdio():
     for key, env in SEED_ENV.items():
         if os.environ.get(env):
             cfg[key] = _coerce(key, os.environ[env])
-    if os.environ.get("INFLUX_TOKEN_FILE"):
-        with open(os.path.expanduser(os.environ["INFLUX_TOKEN_FILE"])) as f:
-            cfg["influx_token"] = f.read().strip()
     for line in sys.stdin:
         line = line.strip()
         if not line:

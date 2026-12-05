@@ -18,3 +18,5 @@ services:
 
 volumes:
   influxdb2-mcp-data:
+
+# Keeping the token out of the settings file with Docker secrets: see "Docker secrets" in the README.
