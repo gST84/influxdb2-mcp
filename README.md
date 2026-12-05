@@ -107,45 +107,85 @@ Upgrading from 1.0.x converts a stored plain-text admin password to a hash on fi
 
 ### Docker secrets
 
-Keep the InfluxDB token (and optionally the admin password) out of the settings file and the compose file:
+Keep the InfluxDB token out of the settings file (and out of `docker-compose.yml`) by giving it
+to the container as a Docker secret. Run these steps on the Docker host, in the folder that holds
+your `docker-compose.yml`.
+
+**1. Create a folder for secrets**
+
+```bash
+mkdir -p secrets && chmod 700 secrets
+```
+
+**2. Write the token to a file**
+
+Paste the token at the prompt (it is not shown) and press Enter. This keeps it out of your shell history:
+
+```bash
+read -rs -p "InfluxDB token: " T && printf '%s' "$T" > secrets/influx_token.txt && unset T && echo
+```
+
+**3. Let the container read it**
+
+The container runs as uid `10001`. With plain Docker Compose, secrets are bind-mounted with the
+host file's owner and permissions:
+
+```bash
+sudo chown 10001 secrets/influx_token.txt && sudo chmod 400 secrets/influx_token.txt
+```
+
+**4. Reference it in `docker-compose.yml`**
 
 ```yaml
 services:
   influxdb2-mcp:
     image: ghcr.io/gst84/influxdb2-mcp:latest
+    container_name: influxdb2-mcp
     restart: unless-stopped
     ports:
       - "8787:8787"
     volumes:
       - influxdb2-mcp-data:/data
     environment:
-      INFLUX_URL: "http://192.168.1.10:8086"
-      INFLUX_ORG: "my-org"
-      INFLUX_TOKEN_FILE: /run/secrets/influx_token
-      ADMIN_PASSWORD_FILE: /run/secrets/mcp_admin_password
+      INFLUX_TOKEN_FILE: /run/secrets/influx_token   # path inside the container
     secrets:
       - influx_token
-      - mcp_admin_password
 
 secrets:
   influx_token:
-    file: ./secrets/influx_token.txt
-  mcp_admin_password:
-    file: ./secrets/mcp_admin_password.txt
+    file: ./secrets/influx_token.txt                 # the file from step 2
 
 volumes:
   influxdb2-mcp-data:
 ```
 
-The container runs as uid `10001`, so the secret files must be readable by that user
-(with plain Docker Compose they are bind-mounted with the host file's permissions):
+**5. Restart and check**
 
 ```bash
-mkdir -p secrets && chmod 700 secrets
-printf '%s' 'your-influx-token' > secrets/influx_token.txt
-printf '%s' 'a-strong-password' > secrets/mcp_admin_password.txt
-sudo chown 10001 secrets/*.txt && sudo chmod 400 secrets/*.txt
+docker compose up -d
+docker logs influxdb2-mcp
 ```
+
+- If a token was stored on the settings page before, the log says
+  *"INFLUX_TOKEN_FILE is set: removed the token stored in the settings file."*
+- On the settings page the token field is disabled and shows "read from secret file /run/secrets/influx_token".
+- **Test with the saved settings** should report "Token OK — … bucket(s) visible".
+
+**Changing the token later:** overwrite the file with step 2 (prefix with `sudo`, as the file now
+belongs to uid 10001). No restart needed: the file is read on every request.
+
+**Admin password and API key as secrets:** the same way, with `ADMIN_PASSWORD_FILE` and
+`MCP_API_KEY_FILE` pointing to `/run/secrets/<name>` and an extra entry under `secrets:`.
+
+**Troubleshooting**
+
+| Symptom | Cause |
+|---|---|
+| `Cannot read INFLUX_TOKEN_FILE … Permission denied` | Owner or mode from step 3 is wrong |
+| `Cannot read INFLUX_TOKEN_FILE … No such file or directory` | Path under `secrets:` or `INFLUX_TOKEN_FILE` doesn't match |
+| `InfluxDB HTTP 401: unauthorized access` | Wrong token in the file, e.g. a missing character or trailing space. An InfluxDB token is usually 88 characters: `sudo wc -c secrets/influx_token.txt` |
+
+Never commit the `secrets/` folder; it is already listed in this repo's `.gitignore`.
 
 ## Running without Docker
 
